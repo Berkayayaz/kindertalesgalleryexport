@@ -37,3 +37,29 @@ def test_leftover_part_file_does_not_count_as_complete(tmp_path):
     to_download, skipped = filter_skipped(items, scan_existing(str(tmp_path)))
     assert to_download == items
     assert skipped == 0
+
+
+import ssl
+from core import download_file, make_ssl_ctx
+
+
+def test_download_file_writes_content_and_leaves_no_part(file_server, tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    url = f"{file_server}/sample.bin"
+    ok = download_file(url, str(dest), "pic.jpg", make_ssl_ctx())
+
+    assert ok is True
+    assert (dest / "pic.jpg").read_bytes() == b"kindertales-test-bytes"
+    assert not (dest / "pic.jpg.part").exists()
+
+
+def test_download_file_404_returns_false_and_cleans_part(file_server, tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    bad_url = f"{file_server}/missing.bin"
+    ok = download_file(bad_url, str(dest), "pic.jpg", make_ssl_ctx())
+
+    assert ok is False
+    assert not (dest / "pic.jpg").exists()
+    assert not (dest / "pic.jpg.part").exists()
