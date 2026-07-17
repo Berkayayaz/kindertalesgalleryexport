@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Build artifacts
+build/
+dist/
+*.spec
+
+# Playwright
+playwright-report/
+
+# OS
+Thumbs.db
+.DS_Store
