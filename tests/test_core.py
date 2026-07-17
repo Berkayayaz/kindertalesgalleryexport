@@ -40,7 +40,7 @@ def test_leftover_part_file_does_not_count_as_complete(tmp_path):
 
 
 import ssl
-from core import download_file, make_ssl_ctx
+from core import download_file, make_ssl_ctx, download_one
 
 
 def test_download_file_writes_content_and_leaves_no_part(file_server, tmp_path):
@@ -63,3 +63,35 @@ def test_download_file_404_returns_false_and_cleans_part(file_server, tmp_path):
     assert ok is False
     assert not (dest / "pic.jpg").exists()
     assert not (dest / "pic.jpg.part").exists()
+
+
+def test_download_one_downloads_when_missing(file_server, tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    item = {"url": f"{file_server}/sample.bin", "filename": "pic.jpg"}
+    result = download_one(item, str(dest), set(), make_ssl_ctx())
+
+    assert result == {"status": "ok", "filename": "pic.jpg"}
+    assert (dest / "pic.jpg").exists()
+
+
+def test_download_one_skips_when_already_present(file_server, tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    (dest / "pic.jpg").write_bytes(b"already-here")
+    item = {"url": f"{file_server}/sample.bin", "filename": "pic.jpg"}
+    result = download_one(item, str(dest), {"pic.jpg"}, make_ssl_ctx())
+
+    assert result == {"status": "skipped", "filename": "pic.jpg"}
+    # Not re-downloaded
+    assert (dest / "pic.jpg").read_bytes() == b"already-here"
+
+
+def test_download_one_fails_after_retries(file_server, tmp_path):
+    dest = tmp_path / "out"
+    dest.mkdir()
+    item = {"url": f"{file_server}/missing.bin", "filename": "pic.jpg"}
+    result = download_one(item, str(dest), set(), make_ssl_ctx(), retries=1)
+
+    assert result == {"status": "failed", "filename": "pic.jpg"}
+    assert not (dest / "pic.jpg").exists()

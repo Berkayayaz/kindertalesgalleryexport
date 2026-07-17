@@ -2,7 +2,8 @@
 
 tkinter GUI + Playwright worker thread. Bundled with PyInstaller into a single
 KindertalesDownloader.exe. The friend double-clicks, logs in, opens a gallery;
-the app auto-detects it, extracts all media URLs, and downloads them into the
+the app auto-detects it, walks the gallery, and downloads each photo/video the
+instant it is discovered (before its short-lived CDN link can expire) into the
 Photos/ folder beside the exe (skipping any that already exist).
 """
 import os
@@ -10,12 +11,13 @@ import sys
 import queue
 import threading
 import tkinter as tk
+from datetime import datetime
 from tkinter import ttk
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
 
-from core import scan_existing, filter_skipped, download_file, make_ssl_ctx
+from core import scan_existing, download_one, make_ssl_ctx
 
 LOGIN_URL = "https://app.kindertales.com/index.php?pg=dashboard"
 GALLERY_TIMEOUT_MS = 10 * 60 * 1000  # 10 minutes to log in + open a gallery
@@ -46,11 +48,32 @@ def launch_browser(playwright):
 
 
 def run_worker(status_q):
-    """Background thread: drive the browser, extract URLs, download. Posts
-    (kind, *args) tuples to status_q for the GUI to render."""
+    """Background thread: drive the browser and download each item in real time.
+
+    Architecture note: downloads happen INSIDE the gallery walk, not after it.
+    The CDN links Kindertales serves are short-lived, so each URL must be
+    fetched the moment it appears. We expose window.downloadItem(url, filename)
+    to the page via Playwright; the injected JS awaits it per item before
+    clicking "next". Posts (kind, *args) tuples to status_q for the GUI.
+    """
+    log_path = os.path.join(app_dir(), "debug.log")
+    def log(msg):
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
     try:
+        log("worker start")
         photos_dir = os.path.join(app_dir(), "Photos")
         os.makedirs(photos_dir, exist_ok=True)
+        log(f"photos_dir={photos_dir}")
+
+        existing = scan_existing(photos_dir)
+        ctx = make_ssl_ctx()
+        counters = {"ok": 0, "skipped": 0, "failed": 0, "seen": 0}
 
         status_q.put(("status", "Starting browser..."))
         with sync_playwright() as p:
@@ -58,9 +81,39 @@ def run_worker(status_q):
             if browser is None:
                 status_q.put(("fatal", "Could not start Microsoft Edge or Google Chrome.\nPlease make sure Edge is installed, then try again."))
                 return
+            log("browser launched")
             page = browser.new_page()
+
+            # Expose a Python callback the gallery JS calls PER ITEM. Returning
+            # a string status lets the JS classify the result. This runs on a
+            # Playwright-managed thread, so we only touch thread-safe state
+            # (the counters dict, existing set, status_q).
+            def download_item(url, filename):
+                counters["seen"] += 1
+                log(f"download_item #{counters['seen']} {filename} {url[:80]}...")
+                try:
+                    result = download_one(
+                        {"url": url, "filename": filename},
+                        photos_dir, existing, ctx, retries=1,
+                    )
+                except Exception as e:
+                    log(f"  download_one raised: {e}")
+                    result = {"status": "failed", "filename": filename}
+
+                st = result["status"]
+                counters[st] = counters.get(st, 0) + 1
+                status_q.put(("item", counters["seen"], filename, st,
+                              counters["ok"], counters["skipped"], counters["failed"]))
+                log(f"  -> {st}")
+                # Map to the value the JS expects: 'skipped' | True (ok) | False (failed)
+                return "skipped" if st == "skipped" else (st == "ok")
+
+            page.expose_function("downloadItem", download_item)
+            log("exposed window.downloadItem")
+
             page.goto(LOGIN_URL)
             status_q.put(("status", "Browser open. Please LOG IN, then click into a gallery."))
+            log(f"navigated to {LOGIN_URL}")
 
             try:
                 page.wait_for_selector("#gallery_right", timeout=GALLERY_TIMEOUT_MS)
@@ -69,42 +122,27 @@ def run_worker(status_q):
                 browser.close()
                 return
 
-            status_q.put(("status", "Gallery detected. Scanning for photos and videos..."))
+            log("gallery detected, injecting JS")
+            status_q.put(("status", "Gallery detected. Downloading as it walks... (each item saved immediately)"))
+            status_q.put(("walking", len(existing)))  # switch bar to determinate-ish
+
             js = Path(resource_path("fetch_gallery.js")).read_text(encoding="utf-8")
             try:
-                items = page.evaluate(js)
+                summary = page.evaluate(js)
             except Exception as e:
+                log(f"evaluate raised: {e}")
                 status_q.put(("fatal", f"Could not read the gallery:\n{e}"))
                 browser.close()
                 return
 
-            # We have every URL now; the browser is no longer needed.
+            log(f"walk done: {summary}")
+            status_q.put(("done", summary.get("ok", counters["ok"]),
+                          summary.get("skipped", counters["skipped"]),
+                          summary.get("failed", counters["failed"]),
+                          photos_dir))
             browser.close()
-
-        existing = scan_existing(photos_dir)
-        to_download, skipped = filter_skipped(items, existing)
-        total = len(to_download)
-
-        if total == 0:
-            status_q.put(("done", 0, skipped, photos_dir))
-            return
-
-        status_q.put(("found", total, skipped))
-        status_q.put(("status", f"Downloading {total} new file(s) (skipping {skipped} already saved)..."))
-
-        ctx = make_ssl_ctx()
-        saved = 0
-        for i, item in enumerate(to_download, start=1):
-            # one retry on failure, then move on
-            ok = download_file(item["url"], photos_dir, item["filename"], ctx)
-            if not ok:
-                ok = download_file(item["url"], photos_dir, item["filename"], ctx)
-            if ok:
-                saved += 1
-            status_q.put(("progress", i, total, item["filename"], saved))
-
-        status_q.put(("done", saved, skipped, photos_dir))
     except Exception as e:
+        log(f"worker fatal: {e}")
         status_q.put(("fatal", f"Unexpected error:\n{e}"))
 
 
@@ -150,19 +188,24 @@ class App:
         kind = msg[0]
         if kind == "status":
             self.status.set(msg[1])
-        elif kind == "found":
-            total, skipped = msg[1], msg[2]
+        elif kind == "walking":
+            # Gallery walk has started. We don't know the total up front
+            # (items are discovered one at a time), so show an indeterminate
+            # "working" bar and a running counter via 'item' messages.
             self.bar.stop()
-            self.bar.configure(mode="determinate", maximum=total, value=0)
-        elif kind == "progress":
-            i, total, filename, saved = msg[1], msg[2], msg[3], msg[4]
-            self.bar["value"] = i
-            self.detail.set(f"{i} / {total}   (saved {saved})   {filename}")
+            self.bar.configure(mode="indeterminate")
+            self.bar.start(15)
+        elif kind == "item":
+            i, filename, st, ok, skipped, failed = msg[1], msg[2], msg[3], msg[4], msg[5], msg[6]
+            self.detail.set(
+                f"#{i}  {filename}  [{st}]   |  saved {ok} · skipped {skipped} · failed {failed}"
+            )
         elif kind == "done":
-            saved, skipped, photos_dir = msg[1], msg[2], msg[3]
+            saved, skipped, failed, photos_dir = msg[1], msg[2], msg[3], msg[4]
             self.bar.stop()
             self.bar.configure(mode="determinate", maximum=1, value=1)
-            self.status.set(f"Done! {saved} file(s) saved. ({skipped} were already there.)")
+            extra = f" ({failed} failed)" if failed else ""
+            self.status.set(f"Done! {saved} file(s) saved. ({skipped} were already there.){extra}")
             self.detail.set("You can close this window. Your files are in the Photos folder.")
             self._final_dir = photos_dir
             self.open_btn.configure(state="normal")

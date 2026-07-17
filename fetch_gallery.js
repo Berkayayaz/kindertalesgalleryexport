@@ -1,9 +1,15 @@
-// Walks the Kindertales gallery by clicking #gallery_right, detects the active
-// media (image or video), and returns an array of {url, filename} for every
-// item. Designed to be passed wholesale to Playwright's page.evaluate(), which
-// awaits the returned Promise.
+// Walks the Kindertales gallery by clicking #gallery_right and, for EACH item
+// as it is discovered, immediately asks Python to download it BEFORE advancing
+// to the next. This is critical: the CDN URLs are short-lived, so a URL must be
+// fetched the instant it appears (deferring downloads until the end = expired links).
+//
+// Python exposes window.downloadItem(url, filename) -> true|false via Playwright's
+// expose_function. We await it so the download finishes before we click "next".
+// We return a summary {downloaded, skipped, failed, total} at the end.
 (async () => {
-    const results = [];
+    const downloaded = [];
+    const skipped = [];
+    const failed = [];
     const globalDateCounters = {};
     let firstUrlBase = null;
     let previousUrlBase = null; // detects when the DOM actually updates
@@ -75,9 +81,24 @@
 
         globalDateCounters[formattedDate] = (globalDateCounters[formattedDate] || 0) + 1;
         const filename = `${formattedDate}-${globalDateCounters[formattedDate]}.${extension}`;
-        results.push({ url: currentUrl, filename: filename });
+
+        // DOWNLOAD IMMEDIATELY, before advancing. await keeps us here until
+        // Python has saved the file (or given up), so the URL is still fresh.
+        try {
+            const ok = await window.downloadItem(currentUrl, filename);
+            if (ok === 'skipped') skipped.push(filename);
+            else if (ok === true || ok === 'ok') downloaded.push(filename);
+            else failed.push(filename);
+        } catch (e) {
+            failed.push(filename);
+        }
 
         nextButton.click();
     }
-    return results;
+    return {
+        downloaded: downloaded.length,
+        skipped: skipped.length,
+        failed: failed.length,
+        total: downloaded.length + skipped.length + failed.length,
+    };
 })()

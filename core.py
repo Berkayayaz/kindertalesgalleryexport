@@ -64,3 +64,23 @@ def download_file(url, photos_dir, filename, ctx):
             except OSError:
                 pass
         return False
+
+
+def download_one(item, photos_dir, existing, ctx, retries=1):
+    """Download a single {url, filename} item, honoring resume.
+
+    Returns a dict describing the outcome so the GUI can update:
+      {"status": "skipped", "filename": ...}     -- already in existing
+      {"status": "ok", "filename": ...}          -- downloaded
+      {"status": "failed", "filename": ...}      -- retried, still failed
+    """
+    filename = item["filename"]
+    if filename in existing:
+        return {"status": "skipped", "filename": filename}
+
+    attempts = retries + 1
+    for _ in range(attempts):
+        if download_file(item["url"], photos_dir, filename, ctx):
+            existing.add(filename)
+            return {"status": "ok", "filename": filename}
+    return {"status": "failed", "filename": filename}
