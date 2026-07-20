@@ -9,6 +9,7 @@ Photos/ folder beside the exe (skipping any that already exist).
 import os
 import sys
 import queue
+import subprocess
 import threading
 import tkinter as tk
 from datetime import datetime
@@ -24,10 +25,30 @@ GALLERY_TIMEOUT_MS = 10 * 60 * 1000  # 10 minutes to log in + open a gallery
 
 
 def app_dir():
-    """Directory the program lives in -- beside the frozen exe, or beside this file."""
+    """Directory the program lives in -- beside the frozen exe/app, or beside this file."""
     if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
+        # When frozen with PyInstaller --onefile on macOS, sys.executable is
+        # inside the .app bundle (e.g. .../KindertalesDownloader.app/Contents/
+        # MacOS/KindertalesDownloader). We want the Photos folder next to the
+        # .app itself, so walk up to the bundle's parent directory.
+        exe = os.path.dirname(sys.executable)
+        if sys.platform == "darwin" and ".app/Contents/MacOS" in exe.replace("\\", "/"):
+            return os.path.dirname(os.path.dirname(os.path.dirname(exe)))
+        return exe
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def open_in_file_manager(path):
+    """Open `path` in the OS file manager. Cross-platform (Win/Mac/Linux)."""
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
 
 
 def resource_path(relative):
@@ -173,7 +194,7 @@ class App:
 
     def open_folder(self):
         if self._final_dir and os.path.isdir(self._final_dir):
-            os.startfile(self._final_dir)
+            open_in_file_manager(self._final_dir)
 
     def poll(self):
         try:
@@ -210,10 +231,7 @@ class App:
             self._final_dir = photos_dir
             self.open_btn.configure(state="normal")
             # auto-open the folder so they see their pictures
-            try:
-                os.startfile(photos_dir)
-            except Exception:
-                pass
+            open_in_file_manager(photos_dir)
         elif kind == "fatal":
             self.bar.stop()
             self.status.set("Problem: " + msg[1])
