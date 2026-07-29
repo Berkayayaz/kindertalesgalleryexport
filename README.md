@@ -13,8 +13,12 @@ the [GitHub Actions builds](../../actions) (see "Downloading a build" below).
 - **macOS:** unzip `KindertalesDownloader-macos.zip`, then drag
   `KindertalesDownloader.app` next to an empty `Photos/` folder.
 
-Requirements: **Microsoft Edge** (Windows) or **Safari/Chromium** (macOS) —
-already installed on all modern machines. No Python, no console, no setup.
+Requirements: **None!** The app bundles its own Chromium browser, so it works
+on any Windows or macOS machine regardless of what browsers are installed
+(including Safari-only Macs). No Python, no console, no setup.
+
+> The app is large (~230 MB) because it includes a full browser. This is the
+> trade-off for "works on any machine, no installs."
 
 ### How to use it
 
@@ -76,9 +80,10 @@ python -m pytest -q
 
 ### How it works
 
-- `app.py` — tkinter GUI + Playwright worker. Launches the user's real browser
-  (Edge on Windows, Chrome on macOS), auto-detects an open gallery, and exposes
-  a `window.downloadItem(url, filename)` callback to the page.
+- `app.py` — tkinter GUI + Playwright worker. Launches a Chromium browser
+  **bundled with the app** (no dependency on a system Edge/Chrome/Safari),
+  auto-detects an open gallery, and exposes a `window.downloadItem(url,
+  filename)` callback to the page.
 - `fetch_gallery.js` — injected into the gallery page. Walks the gallery by
   clicking `#gallery_right`, and for each item **immediately** asks Python to
   download it (before its short-lived CDN link can expire), then advances.

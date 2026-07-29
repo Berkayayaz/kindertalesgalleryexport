@@ -39,7 +39,7 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Build
+      - name: Build (this installs Chromium and bundles it into the app)
         run: python build.py
 
       - name: Zip macOS app (so GitHub can attach it)

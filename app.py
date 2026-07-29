@@ -52,20 +52,46 @@ def open_in_file_manager(path):
 
 
 def resource_path(relative):
-    """Resolve a bundled resource (fetch_gallery.js) under PyInstaller _MEIPASS,
-    or in the project dir during development."""
+    """Resolve a bundled resource (fetch_gallery.js, chromium) under PyInstaller
+    _MEIPASS, or in the project dir during development."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, relative)
 
 
-def launch_browser(playwright):
-    """Try Edge (preinstalled on Win10/11), then Chrome. Returns browser or None."""
-    for channel in ("msedge", "chrome"):
-        try:
-            return playwright.chromium.launch(channel=channel, headless=False)
-        except Exception:
-            continue
+def find_bundled_chromium():
+    """Find the Chromium executable bundled with the app (or, in dev, the one
+    Playwright installed in its default cache). Returns an absolute path, or
+    None to let Playwright use its default lookup.
+    """
+    if getattr(sys, "frozen", False):
+        # Bundled at build time under _MEIPASS/chromium. Layout inside that
+        # folder matches Playwright's cache structure so we just point at the exe.
+        bundle = resource_path("chromium")
+        if os.path.isdir(bundle):
+            if sys.platform == "win32":
+                exe = os.path.join(bundle, "chrome-win", "chrome.exe")
+            elif sys.platform == "darwin":
+                exe = os.path.join(bundle, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium")
+            else:
+                exe = os.path.join(bundle, "chrome-linux", "chrome")
+            if os.path.exists(exe):
+                return exe
     return None
+
+
+def launch_browser(playwright):
+    """Launch the Chromium bundled with the app (no dependency on a system Edge
+    or Chrome). The build bundles Playwright's Chromium so this works on any
+    machine regardless of what browsers are installed (including Safari-only Macs).
+    """
+    try:
+        exe = find_bundled_chromium()
+        if exe:
+            return playwright.chromium.launch(headless=False, executable_path=exe)
+        # Dev fallback: use Playwright's default installed Chromium.
+        return playwright.chromium.launch(headless=False)
+    except Exception as e:
+        raise RuntimeError(f"Could not start the bundled Chromium browser: {e}") from e
 
 
 def run_worker(status_q):
@@ -99,9 +125,6 @@ def run_worker(status_q):
         status_q.put(("status", "Starting browser..."))
         with sync_playwright() as p:
             browser = launch_browser(p)
-            if browser is None:
-                status_q.put(("fatal", "Could not start Microsoft Edge or Google Chrome.\nPlease make sure Edge is installed, then try again."))
-                return
             log("browser launched")
             page = browser.new_page()
 
