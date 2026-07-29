@@ -58,25 +58,68 @@ def resource_path(relative):
     return os.path.join(base, relative)
 
 
-def find_bundled_chromium():
-    """Find the Chromium executable bundled with the app (or, in dev, the one
-    Playwright installed in its default cache). Returns an absolute path, or
-    None to let Playwright use its default lookup.
+def find_chromium_inside(folder):
+    """Given the extracted Chromium payload root, find the browser executable
+    across platforms/layouts. Playwright's folder name varies by version and
+    arch (chrome-win, chrome-win64, chrome-mac, chrome-mac-arm64, chrome-linux),
+    so we glob rather than hardcode.
     """
-    if getattr(sys, "frozen", False):
-        # Bundled at build time under _MEIPASS/chromium. Layout inside that
-        # folder matches Playwright's cache structure so we just point at the exe.
-        bundle = resource_path("chromium")
-        if os.path.isdir(bundle):
-            if sys.platform == "win32":
-                exe = os.path.join(bundle, "chrome-win", "chrome.exe")
-            elif sys.platform == "darwin":
-                exe = os.path.join(bundle, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium")
-            else:
-                exe = os.path.join(bundle, "chrome-linux", "chrome")
-            if os.path.exists(exe):
-                return exe
+    root = Path(folder)
+    if sys.platform == "win32":
+        for cand in root.glob("chrome-win*/chrome.exe"):
+            return str(cand)
+    elif sys.platform == "darwin":
+        # Any *.app bundle under any chrome-mac* dir
+        for app in root.glob("chrome-mac*/*.app"):
+            exe_dir = app / "Contents" / "MacOS"
+            if exe_dir.is_dir():
+                for f in exe_dir.iterdir():
+                    return str(f)
+    else:
+        for cand in root.glob("chrome-linux*/chrome"):
+            return str(cand)
     return None
+
+
+def get_chromium_exe():
+    """Return the path to a usable Chromium executable.
+
+    Frozen app: the Chromium install was zipped at build time (to avoid
+    PyInstaller binary processing) and bundled as chromium_payload.zip. We
+    unzip it once into a writable cache beside the app and locate the exe.
+    Dev mode: use Playwright's default-installed Chromium (returns None).
+    """
+    if not getattr(sys, "frozen", False):
+        return None  # dev: let Playwright resolve its own install
+
+    # Writable, persistent cache beside the app's real location.
+    cache_root = os.path.join(app_dir(), ".chromium_cache")
+    extracted = os.path.join(cache_root, "chromium")
+    exe = find_chromium_inside(extracted)
+    if exe:
+        return exe
+
+    # First run: unzip the bundled payload.
+    payload = resource_path("chromium_payload.zip")
+    if not os.path.exists(payload):
+        return None
+    try:
+        import zipfile
+        os.makedirs(cache_root, exist_ok=True)
+        with zipfile.ZipFile(payload) as zf:
+            zf.extractall(extracted)
+        # macOS: the inner binary inside a .app may need the executable bit set
+        # again; the zip preserves perms, but be defensive.
+        if sys.platform == "darwin":
+            found = find_chromium_inside(extracted)
+            if found:
+                try:
+                    os.chmod(found, 0o755)
+                except OSError:
+                    pass
+        return find_chromium_inside(extracted)
+    except Exception:
+        return None
 
 
 def launch_browser(playwright):
@@ -85,7 +128,7 @@ def launch_browser(playwright):
     machine regardless of what browsers are installed (including Safari-only Macs).
     """
     try:
-        exe = find_bundled_chromium()
+        exe = get_chromium_exe()
         if exe:
             return playwright.chromium.launch(headless=False, executable_path=exe)
         # Dev fallback: use Playwright's default installed Chromium.
