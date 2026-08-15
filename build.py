@@ -4,9 +4,14 @@ Runs on Windows (produces .exe) or macOS (produces .app). The app bundles its
 own Chromium browser so it works on any machine regardless of what browsers
 are installed (including Safari-only Macs).
 
-The Chromium is bundled as a ZIP payload so PyInstaller does NOT try to process
-its binaries (which fails on macOS arm64 with 'Failed to process binary'). The
-app unzips it on first run.
+The Chromium is bundled as a TAR.GZ payload. Two reasons:
+1. PyInstaller must NOT process the raw binaries (fails on macOS arm64 with
+   'Failed to process binary') -- a tarball is opaque data to it.
+2. It must be TAR, not ZIP: Python's zipfile does not preserve Unix symlinks,
+   and Chromium's macOS .app bundle contains critical symlinks (framework
+   Versions/Current etc). A zip round-trip corrupts the bundle, macOS code
+   signature validation then fails and the OS kills Chrome at framework load.
+   tarfile preserves symlinks and permissions faithfully.
 
 Usage:
     python build.py        # build for whatever OS you're on
@@ -16,7 +21,7 @@ import platform
 import shutil
 import subprocess
 import sys
-import zipfile
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -27,8 +32,8 @@ SEP = ";" if sys.platform == "win32" else ":"
 # Where Playwright will install Chromium during the build. We pin this to a
 # project-local folder so we can bundle it deterministically.
 CHROMIUM_DIR = ROOT / "chromium"
-# The ZIP payload we hand to PyInstaller (kept out of binary processing).
-CHROMIUM_ZIP = ROOT / "chromium_payload.zip"
+# The TAR.GZ payload we hand to PyInstaller (kept out of binary processing).
+CHROMIUM_TARBALL = ROOT / "chromium_payload.tar.gz"
 
 HIDDEN_IMPORTS = [
     "--hidden-import=tkinter",
@@ -41,8 +46,9 @@ def clean():
         p = ROOT / d
         if p.exists():
             shutil.rmtree(p)
-    if CHROMIUM_ZIP.exists():
-        CHROMIUM_ZIP.unlink()
+    for f in (CHROMIUM_TARBALL, ROOT / "chromium_payload.zip"):  # zip = legacy
+        if f.exists():
+            f.unlink()
 
 
 def install_chromium():
@@ -68,34 +74,32 @@ def find_chromium_subdir():
     return full[0]
 
 
-def make_chromium_zip():
-    """Zip the Chromium install into a single payload file.
+def make_chromium_tarball():
+    """Tar the Chromium install into a single payload file.
 
-    We bundle Chromium as a ZIP (not as --add-data on the raw folder) because
-    PyInstaller tries to re-sign/re-process every Mach-O / PE binary it sees in
-    --add-data, and that fails for Chromium's binary on macOS arm64. A ZIP is
-    treated as opaque data and skipped by binary processing. The app unzips it
-    into a writable cache dir on first run.
+    MUST be tar (not zip): tarfile preserves symlinks and Unix permissions,
+    which Chromium's macOS .app bundle needs for its code signature to stay
+    valid. See module docstring.
     """
     cr_dir = find_chromium_subdir()
-    print(f"Zipping {cr_dir} -> {CHROMIUM_ZIP} ...")
-    if CHROMIUM_ZIP.exists():
-        CHROMIUM_ZIP.unlink()
-    # archive the contents so they extract cleanly into one folder
-    with zipfile.ZipFile(CHROMIUM_ZIP, "w", zipfile.ZIP_DEFLATED) as zf:
+    print(f"Tarring {cr_dir} -> {CHROMIUM_TARBALL} ...")
+    if CHROMIUM_TARBALL.exists():
+        CHROMIUM_TARBALL.unlink()
+    with tarfile.open(CHROMIUM_TARBALL, "w:gz", compresslevel=6) as tf:
         for path in cr_dir.rglob("*"):
-            if path.is_file():
-                zf.write(path, path.relative_to(cr_dir))
-    return CHROMIUM_ZIP
+            # recursive=False: rglob already walks everything; tarfile.add on a
+            # symlink stores it as a symlink (dereference=False default).
+            tf.add(path, arcname=str(path.relative_to(cr_dir)), recursive=False)
+    return CHROMIUM_TARBALL
 
 
 def build():
     install_chromium()
-    make_chromium_zip()
+    make_chromium_tarball()
 
     add_data_flags = [
         f"--add-data=fetch_gallery.js{SEP}.",
-        f"--add-data={CHROMIUM_ZIP}{SEP}.",
+        f"--add-data={CHROMIUM_TARBALL}{SEP}.",
     ]
 
     cmd = [

@@ -9,6 +9,7 @@ Photos/ folder beside the exe (skipping any that already exist).
 import os
 import sys
 import queue
+import shutil
 import subprocess
 import threading
 import tkinter as tk
@@ -81,45 +82,111 @@ def find_chromium_inside(folder):
     return None
 
 
+def _harden_mac_bundle(extract_dir):
+    """Make an extracted Chromium .app launchable on macOS.
+
+    Two things can stop it from launching:
+    1. Inherited quarantine flags (the payload was downloaded from the
+       internet inside our app) -- strip them.
+    2. Code-signature validation failure if anything about the bundle changed
+       in transit -- re-sign ad-hoc (codesign --sign -), which needs no Apple
+       developer account and makes the bundle self-consistent again.
+    Best-effort: never raises.
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(
+            ["xattr", "-dr", "com.apple.quarantine", extract_dir],
+            capture_output=True, timeout=60,
+        )
+    except Exception:
+        pass
+    root = Path(extract_dir)
+    for app_bundle in root.glob("chrome-mac*/*.app"):
+        try:
+            subprocess.run(
+                ["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)],
+                capture_output=True, timeout=300,
+            )
+        except Exception:
+            pass
+
+
+def extract_payload(extract_dir):
+    """Extract the bundled Chromium tarball into extract_dir.
+
+    Returns True on success, False otherwise. On macOS also strips quarantine
+    and re-signs the .app bundles (see _harden_mac_bundle).
+    """
+    payload = resource_path("chromium_payload.tar.gz")
+    if not os.path.exists(payload):
+        return False
+    try:
+        import tarfile
+        os.makedirs(extract_dir, exist_ok=True)
+        with tarfile.open(payload, "r:gz") as tf:
+            try:
+                tf.extractall(extract_dir, filter="data")
+            except TypeError:  # Python < 3.12 has no filter kwarg
+                tf.extractall(extract_dir)
+        _harden_mac_bundle(extract_dir)
+        return True
+    except Exception:
+        return False
+
+
+# Bump whenever the payload format or extraction logic changes in a way that
+# makes old caches unusable (e.g. the broken zip-based cache of v1). A stale
+# cache is wiped and re-extracted automatically.
+CACHE_VERSION = "tar-v2"
+
+
 def get_chromium_exe():
     """Return the path to a usable Chromium executable.
 
-    Frozen app: the Chromium install was zipped at build time (to avoid
-    PyInstaller binary processing) and bundled as chromium_payload.zip. We
-    unzip it once into a writable cache beside the app and locate the exe.
+    Frozen app: Chromium ships inside the app as chromium_payload.tar.gz; we
+    extract it once into a versioned cache beside the app. If the cache is
+    from an older payload format, it is wiped and rebuilt.
     Dev mode: use Playwright's default-installed Chromium (returns None).
     """
     if not getattr(sys, "frozen", False):
         return None  # dev: let Playwright resolve its own install
 
-    # Writable, persistent cache beside the app's real location.
     cache_root = os.path.join(app_dir(), ".chromium_cache")
+    marker = os.path.join(cache_root, "version.txt")
     extracted = os.path.join(cache_root, "chromium")
-    exe = find_chromium_inside(extracted)
-    if exe:
-        return exe
 
-    # First run: unzip the bundled payload.
-    payload = resource_path("chromium_payload.zip")
-    if not os.path.exists(payload):
+    def cache_is_current():
+        try:
+            with open(marker, "r", encoding="utf-8") as f:
+                return f.read().strip() == CACHE_VERSION
+        except OSError:
+            return False
+
+    if cache_is_current():
+        exe = find_chromium_inside(extracted)
+        if exe:
+            return exe
+
+    # Missing, incomplete, or stale-format cache: rebuild from scratch.
+    shutil.rmtree(cache_root, ignore_errors=True)
+    if not extract_payload(extracted):
         return None
     try:
-        import zipfile
         os.makedirs(cache_root, exist_ok=True)
-        with zipfile.ZipFile(payload) as zf:
-            zf.extractall(extracted)
-        # macOS: the inner binary inside a .app may need the executable bit set
-        # again; the zip preserves perms, but be defensive.
-        if sys.platform == "darwin":
-            found = find_chromium_inside(extracted)
-            if found:
-                try:
-                    os.chmod(found, 0o755)
-                except OSError:
-                    pass
-        return find_chromium_inside(extracted)
-    except Exception:
-        return None
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(CACHE_VERSION)
+    except OSError:
+        pass
+
+    found = find_chromium_inside(extracted)
+    if found and sys.platform != "win32":
+        try:
+            os.chmod(found, 0o755)
+        except OSError:
+            pass
+    return found
 
 
 def launch_browser(playwright):

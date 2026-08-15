@@ -10,6 +10,7 @@ dist/
 *.spec
 # Chromium downloaded by build.py during packaging (build cache, not source)
 chromium/
+chromium_payload.tar.gz
 chromium_payload.zip
 # Runtime-extracted Chromium cache created by the frozen app
 .chromium_cache/
